@@ -41,7 +41,7 @@ wechat-reader --db ./data/chat_history.db collect --env-file /path/to/private.en
 
 `--once` 只保存当前会话，不切换；持续采集默认会切换左侧可见列表中的未读会话，`--current-only` 关闭切换。`--chat-name` 可多次指定，仅保存和切入这些会话。它不遍历全部历史、不滚动补录，也不保证捕获屏幕之外或运行前的全部消息；打开会话会改变微信的已读状态。标题不明、窗口未就绪或保存失败时停止并返回错误，不执行登录恢复或自动发送。
 
-沿用原有 OCR 流程与阈值：本地 Vision 负责布局，配置 `DASHSCOPE_API_KEY` 后将变化的截图送往既有视觉模型识别标题与消息，静态画面复用缓存。初次识别依赖视觉模型；缺少配置或识别失败时可能无法确认标题，采集会停止。可用 `--env-file` 读取本机已有配置，只加载 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_BASE_URL`，已有环境变量优先。这里的视觉模型只识别截图，不生成业务记忆。没有更改 OCR 提示词。
+本地 Vision 负责布局，配置 `DASHSCOPE_API_KEY` 后由视觉模型识别标题与消息。首次或明显变化时立即识别。相对上次成功识别的画面，微小变化或空标题沿用 30 秒刷新，已有标题且像素不变或只有输入区光标闪烁时最多复用 10 分钟。刷新间隔由 `SmartPerceptionPipeline.MAX_CACHE_AGE_SECONDS` 和 `IDLE_REFRESH_SECONDS` 维护。缺少配置或识别失败时可能无法确认标题，采集会停止。可用 `--env-file` 读取本机已有配置，只加载 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_BASE_URL`，已有环境变量优先。这里的视觉模型只识别截图，不生成业务记忆。
 
 ## macOS 日常运行
 

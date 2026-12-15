@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 
 from wechat_reader.capture.window_capture import WeChatNotReadyError, WindowCapture
 from wechat_reader.layout.layout_parser import TIMESTAMP_PATTERNS, LayoutParser, UILayout
@@ -227,6 +227,8 @@ class SmartPerceptionPipeline:
     # 消息区域像素差异阈值（0.001 = 0.1%）
     # 原值 0.005 导致大量无实质变化的截图触发 API，烧钱过快
     DEFAULT_PIXEL_DIFF_THRESHOLD = 0.001
+    MAX_CACHE_AGE_SECONDS = 30.0
+    IDLE_REFRESH_SECONDS = 600.0
     # 消息区域 ROI（相对坐标 x1, y1, x2, y2），排除左侧列表和底部输入框
     DEFAULT_MESSAGE_REGION = (0.35, 0.12, 0.95, 0.97)
     # 聊天列表区域（左侧边栏，用于检测新未读、列表滚动等变化）
@@ -262,6 +264,7 @@ class SmartPerceptionPipeline:
         self._last_screenshot: Optional[Path] = None
         self._last_hash: Optional[str] = None
         self._last_perception: Optional[PerceptionResult] = None
+        self._last_perception_at = 0.0
 
         # 连续低差异计数：连续 N 帧差异 < 阈值，进入稳定模式进一步降低阈值
         self._consecutive_low_diff = 0
@@ -358,9 +361,15 @@ class SmartPerceptionPipeline:
             _logger.info("[SmartPipeline] 无历史截图，首次运行，调用API")
             self._consecutive_low_diff = 0
 
+        age = time.monotonic() - self._last_perception_at
+        if skip_api and age >= self.MAX_CACHE_AGE_SECONDS:
+            skip_api = bool(
+                age < self.IDLE_REFRESH_SECONDS
+                and self._last_perception and self._last_perception.chat_name
+                and (curr_hash == self._last_hash or self._only_caret_changed(image_path))
+            )
+
         if skip_api:
-            self._last_screenshot = Path(image_path)
-            self._last_hash = self._compute_hash(image_path)
             self.skip_count += 1
             _logger.info(
                 f"[SmartPipeline] 本地跳过统计: skip_count={self.skip_count}, "
@@ -393,6 +402,8 @@ class SmartPerceptionPipeline:
                 )
             return None
         # API 成功后才推进基线
+        self._last_perception_at = time.monotonic()
+        self._consecutive_low_diff = 0
         self._last_screenshot = Path(image_path)
         self._last_hash = self._compute_hash(image_path)
         for message in result.messages:
@@ -827,6 +838,21 @@ class SmartPerceptionPipeline:
     def _compute_hash(path: str) -> str:
         with open(path, "rb") as f:
             return hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
+
+    def _only_caret_changed(self, image_path: str) -> bool:
+        try:
+            with Image.open(self._last_screenshot) as prev, Image.open(image_path) as curr:
+                if prev.size != curr.size:
+                    return False
+                box = ImageChops.difference(prev.convert("RGB"), curr.convert("RGB")).getbbox()
+                if box is None:
+                    return True
+                x, y, right, bottom = box
+                return (x >= curr.width * self.message_region[0]
+                        and y >= curr.height * self.profile.input_y_min / self.profile.window_height
+                        and right - x <= 4 and 12 <= bottom - y <= 48)
+        except (OSError, ValueError):
+            return False
 
     def _check_pixel_diff(self, prev_path: str, curr_path: str, region: tuple) -> float:
         """计算指定区域像素差异比例。"""
