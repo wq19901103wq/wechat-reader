@@ -171,9 +171,17 @@ class WindowCapture:
         （如左侧边栏的"搜索"、聊天列表、或标题栏文字）。
         这是一种轻量级的布局验证，不依赖具体聊天内容。
 
-        注：Tesseract 未安装时跳过验证（graceful degrade），
-        不阻断主流程，因为主 OCR 使用 qwen-vl-ocr / Vision 框架。
+        纯白截图始终拒绝。未安装 Tesseract 时跳过文字验证。
         """
+        from PIL import Image
+
+        with Image.open(image_path) as img:
+            if img.mode in ("RGB", "RGBA") and img.getextrema() == ((255, 255),) * len(img.getbands()):
+                _logger.warning("[WindowCapture] 微信截图为纯白，跳过云端识别")
+                return False
+            top_region = img.crop((0, 0, min(img.width, 400), min(img.height, 80)))
+            left_region = img.crop((0, 0, min(img.width, 60), min(img.height, 200)))
+
         try:
             import pytesseract
         except ImportError as e:
@@ -181,17 +189,12 @@ class WindowCapture:
             return True
 
         try:
-            from PIL import Image
-            img = Image.open(image_path)
-            # 截取顶部 80px 区域（标题栏 + 搜索框位置）
-            top_region = img.crop((0, 0, min(img.width, 400), min(img.height, 80)))
             text = pytesseract.image_to_string(top_region, lang='chi_sim+eng').strip()
             # 微信窗口顶部通常有"搜索"或当前聊天名
             wechat_indicators = {'搜索', '微信', 'WeChat'}
             if any(ind in text for ind in wechat_indicators):
                 return True
             # fallback：检查左侧边栏区域是否有微信图标特征
-            left_region = img.crop((0, 0, min(img.width, 60), min(img.height, 200)))
             left_text = pytesseract.image_to_string(left_region, lang='chi_sim+eng').strip()
             return bool(left_text)  # 左侧有文字/图标说明是微信
         except pytesseract.TesseractNotFoundError:

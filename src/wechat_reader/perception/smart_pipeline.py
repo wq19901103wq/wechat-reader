@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""L3.5 Smart Vision Pipeline - 本地预判 + qwen3.6-flash API 兜底
+"""L3.5 Smart Vision Pipeline - 本地预判 + Qwen API 兜底
 
 架构:
     截图 → 像素差异判断 ──无变化──→ 本地 LayoutParser(chat_list) + 空 messages
                     │
-                    └──有变化──→ 本地 LayoutParser(chat_list) + qwen3.6-flash(messages)
+                    └──有变化──→ 本地 LayoutParser(chat_list) + Qwen(messages)
 
 优势:
     - 92.6% 的 tick 无需调用 API（基于 69 张连续截图评测）
-    - 消息提取准确率从本地 OCR 的 ~60% 提升到 qwen3.6-flash 的 ~83%
     - 群聊昵称识别、emoji、换行格式全部保留
 """
 
@@ -24,7 +23,8 @@ from typing import Any, Optional
 import numpy as np
 from PIL import Image, ImageChops
 
-from wechat_reader.capture.window_capture import WeChatNotReadyError, WindowCapture
+from wechat_reader.capture.window_capture import CaptureValidationError, WeChatNotReadyError, WindowCapture
+from wechat_reader.perception import DEFAULT_OCR_MODEL
 from wechat_reader.layout.layout_parser import TIMESTAMP_PATTERNS, LayoutParser, UILayout
 from wechat_reader.layout.profile import LayoutProfile
 from wechat_reader.models.base import MEDIA_MESSAGE_TYPES, ChatListItem, ChatMessage, PerceptionResult, Rect, SenderType
@@ -144,9 +144,9 @@ QWEN_SYSTEM_PROMPT = """你是一位专精 UI 截图文字识别的 OCR 引擎�
 
 
 class _QwenAPIClient:
-    """轻量级 qwen3.6-flash API 客户端，只保留核心调用逻辑。"""
+    """轻量级 Qwen API 客户端，只保留核心调用逻辑。"""
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "qwen3.6-flash"):
+    def __init__(self, api_key: Optional[str] = None, model: str = DEFAULT_OCR_MODEL):
         self.api_key = api_key or os.environ.get("DASHSCOPE_API_KEY")
         self.model = model
         if not self.api_key:
@@ -219,7 +219,7 @@ class _QwenAPIClient:
 # ---------------------------------------------------------------------------
 
 class SmartPerceptionPipeline:
-    """智能感知管道：本地预判 + qwen3.6-flash API 兜底。
+    """智能感知管道：本地预判 + Qwen API 兜底。
 
     与 VisionPipeline 接口完全兼容（duck typing），可直接替换。
     """
@@ -294,6 +294,10 @@ class SmartPerceptionPipeline:
         try:
             capture_result = self.capture.capture()
             t_capture_ms = (time.time() - t_capture_start) * 1000
+        except CaptureValidationError as e:
+            self._last_screenshot = self._last_hash = self._last_perception = None
+            _logger.warning("[SmartPipeline] 截图无效，跳过识别: %s", e)
+            return None
         except WeChatNotReadyError as e:
             _logger.warning(f"[SmartPipeline] 窗口捕获失败: {e}")
             raise
@@ -378,7 +382,7 @@ class SmartPerceptionPipeline:
             )
             return self._run_local_only(image_path, window_rect, scale_factor)
 
-        # 4. 有变化：本地 Layout + qwen3.6-flash API（并行）
+        # 4. 有变化：本地 Layout + Qwen API（并行）
         self.api_call_count += 1
         _logger.info(
             f"[SmartPipeline] 触发API调用: api_count={self.api_call_count}, "
@@ -773,13 +777,13 @@ class SmartPerceptionPipeline:
         return {"layout": layout, "elements": elements}
 
     def _run_api_pipeline(self, image_path: str) -> dict:
-        """调用 qwen3.6-flash API。"""
+        """调用 Qwen API。"""
         client = self._get_api_client()
         if client is None:
             _logger.warning("[SmartPipeline] API客户端不可用，跳过API调用")
             return None
         t0 = time.time()
-        _logger.info(f"[SmartPipeline] API请求开始: model=qwen3.6-flash, image={Path(image_path).name}")
+        _logger.info(f"[SmartPipeline] API请求开始: model={client.model}, image={Path(image_path).name}")
         try:
             raw, prompt, response_text, thinking = client.recognize_with_debug(image_path)
             if not isinstance(raw, dict):
@@ -823,7 +827,7 @@ class SmartPerceptionPipeline:
         try:
             self._api_client = _QwenAPIClient(api_key=self._api_key)
             self._api_available = True
-            _logger.info("qwen3.6-flash API 客户端初始化成功")
+            _logger.info("%s API 客户端初始化成功", self._api_client.model)
             return self._api_client
         except Exception as e:
             self._api_available = False
