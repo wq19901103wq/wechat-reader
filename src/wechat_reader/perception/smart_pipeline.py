@@ -245,6 +245,7 @@ class SmartPerceptionPipeline:
         message_region: tuple = DEFAULT_MESSAGE_REGION,
         chat_list_region: tuple = DEFAULT_CHAT_LIST_REGION,
         always_use_api: bool = False,
+        idle_on_empty_chat: bool = False,
     ):
         self.capture = WindowCapture()
         self.ocr = VisionOCREngine()
@@ -261,6 +262,7 @@ class SmartPerceptionPipeline:
         self.message_region = message_region
         self.chat_list_region = chat_list_region
         self.always_use_api = always_use_api
+        self.idle_on_empty_chat = idle_on_empty_chat
         self._last_screenshot: Optional[Path] = None
         self._last_hash: Optional[str] = None
         self._last_perception: Optional[PerceptionResult] = None
@@ -328,6 +330,12 @@ class SmartPerceptionPipeline:
         diff_ratio = None
         if self.always_use_api:
             _logger.info("[SmartPipeline] always_use_api=true，强制调用API（不跳过）")
+        elif self.idle_on_empty_chat and self._last_perception and self._last_perception.is_empty_chat_view:
+            # 未选中会话时只观察右侧全区，包含标题栏。任何变化都直接读新帧。
+            if (time.monotonic() - self._last_perception_at < self.IDLE_REFRESH_SECONDS
+                    and self._same_chat_pane(image_path)):
+                self.skip_count += 1
+                return PerceptionResult("", [], [], image_path, is_empty_chat_view=True)
         elif self._last_screenshot and self._last_screenshot.exists() and self._last_hash is not None:
             curr_hash = self._compute_hash(image_path)
             _logger.debug(
@@ -675,7 +683,16 @@ class SmartPerceptionPipeline:
 
         debug_info = self._build_debug_info(layout, api_prompt, api_response, messages, api_thinking)
         debug_info["api_chat_list"] = api_chat_list
+        empty_view = False
+        if (self.idle_on_empty_chat and api_result.get("explicitly_empty")
+                and local_chat_list and local_result.get("elements") and not layout.is_service_account_list
+                and not layout.chat_name and not layout.self_bubbles):
+            # 列表文字可能越过布局解析的分栏线，按实际截图坐标再核对。
+            with Image.open(image_path) as image:
+                left = int(image.width * self.message_region[0])
+            empty_view = not any(e.bbox.x + e.bbox.width > left for e in local_result["elements"])
         result = PerceptionResult(
+            is_empty_chat_view=empty_view,
             chat_name=api_chat_name,
             messages=messages,
             chat_list_items=chat_list_items,
@@ -809,6 +826,7 @@ class SmartPerceptionPipeline:
                 "chat_name": chat_name,
                 "messages": messages,
                 "chat_list": chat_list,
+                "explicitly_empty": raw.get("chat_name") == "" and raw.get("messages") == [],
                 "prompt": prompt,
                 "response": response_text,
                 "thinking": thinking,
@@ -842,6 +860,18 @@ class SmartPerceptionPipeline:
     def _compute_hash(path: str) -> str:
         with open(path, "rb") as f:
             return hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
+
+    def _same_chat_pane(self, image_path: str) -> bool:
+        if not self._last_screenshot:
+            return False
+        try:
+            with Image.open(self._last_screenshot) as prev, Image.open(image_path) as curr:
+                if prev.size != curr.size or prev.mode != curr.mode:
+                    return False
+                box = (int(curr.width * self.message_region[0]), 0, curr.width, curr.height)
+                return prev.crop(box).tobytes() == curr.crop(box).tobytes()
+        except (OSError, ValueError):
+            return False
 
     def _only_caret_changed(self, image_path: str) -> bool:
         try:

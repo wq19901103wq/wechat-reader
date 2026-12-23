@@ -35,7 +35,7 @@ class WeChatCollector:
         from .perception.smart_pipeline import SmartPerceptionPipeline
         from .store import RawMessageStore
         return cls(RawMessageStore(db_path),
-                   SmartPerceptionPipeline(PROFILE_WECHAT_MAC_1760X1280), **kwargs)
+                   SmartPerceptionPipeline(PROFILE_WECHAT_MAC_1760X1280, idle_on_empty_chat=True), **kwargs)
 
     def _clicker(self, result):
         if result.window_rect is None:
@@ -58,6 +58,8 @@ class WeChatCollector:
                 raise CaptureError("Could not return from the service-account list")
             return CollectionResult("", 0, False, True)
         if not name:
+            if not result.messages and result.is_empty_chat_view:
+                return None
             raise CaptureError("Unidentified chat; refused to assign messages or click another chat")
 
         in_scope = not self.chat_names or name in self.chat_names
@@ -86,7 +88,10 @@ class WeChatCollector:
     def collect_once(self):
         """Capture and persist the current chat without navigating away."""
         with CaptureLease():
-            return self._tick(switch_unread=False)
+            result = self._tick(switch_unread=False)
+            if result is None:
+                raise CaptureError("No chat selected")
+            return result
 
     def run(self, *, interval=5.0, on_result=None, max_ticks=None):
         if interval <= 0 or (max_ticks is not None and max_ticks < 1):
