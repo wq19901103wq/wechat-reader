@@ -345,6 +345,7 @@ class RawMessageStore:
             return new_messages
 
         max_matched = max(matched)
+        recent_ids = {_msg_id(chat_name, msg, is_group) for msg in history_window}
 
         # 分类统计
         discarded = []
@@ -352,7 +353,18 @@ class RawMessageStore:
         for i in range(len(messages)):
             if i not in matched:
                 if i > max_matched:
-                    new_messages.append(messages[i])
+                    # 匹配段之后仍需查重：同一历史块的两个 OCR 变体版本进同一 tick 时，
+                    # LCS 只占用历史条目一次，第二个版本会落到匹配段之后，无条件追加即重复。
+                    # 与无匹配分支一致只查最近窗口；媒体消息不做模糊查重（同款贴纸可合法重发）。
+                    msg = messages[i]
+                    mid = _msg_id(chat_name, msg, is_group)
+                    if (mid not in recent_ids
+                            and (msg.message_type in MEDIA_MESSAGE_TYPES
+                                 or not _is_fuzzy_duplicate(state, msg, lookback=search_window))):
+                        new_messages.append(msg)
+                    else:
+                        _logger.debug("[LCS] %s 匹配段后的重复消息丢弃: %.60s",
+                                      chat_name, msg.text or "")
                 else:
                     discarded.append(messages[i])
 
